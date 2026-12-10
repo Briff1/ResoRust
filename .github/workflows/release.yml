@@ -1,0 +1,53 @@
+name: Release
+
+# Publica um executável novo sempre que uma tag vX.Y.Z é enviada.
+# A tag PRECISA ser igual à versão no Cargo.toml — o app compara a tag
+# da Release com a versão interna dele para saber se há atualização.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Conferir tag x Cargo.toml
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME.TrimStart('v')
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Versão não encontrada no Cargo.toml"
+          }
+          $version = $Matches[1]
+          if ($version -ne $tag) {
+            throw "A tag v$tag não bate com a versão $version do Cargo.toml. Atualize o Cargo.toml, faça commit e só então crie a tag."
+          }
+          "Tag e Cargo.toml conferem: $version"
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compilar release
+        run: cargo build --release
+
+      - name: Preparar executável
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $name = "resorust-$tag-windows-x64.exe"
+          Copy-Item target\release\resorust.exe $name
+          "ASSET=$name" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publicar Release no GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ASSET }}
+          generate_release_notes: true

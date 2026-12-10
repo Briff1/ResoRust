@@ -16,6 +16,7 @@ use crate::demo;
 use crate::library::{self, Track};
 use crate::state::{self, Persisted, Playlist};
 use crate::theme::{self, *};
+use crate::update::{self, CheckOutcome, UpdateInfo};
 use crate::widgets::{self, Icon};
 
 const ROW_HEIGHT: f32 = 56.0;
@@ -186,6 +187,12 @@ enum DownloadEvent {
     Installed(Result<PathBuf, String>),
 }
 
+enum UpdateEvent {
+    CheckFinished(Result<CheckOutcome, String>),
+    DownloadProgress(f32),
+    DownloadFinished(Result<PathBuf, String>),
+}
+
 pub struct ResoRustApp {
     ctx: egui::Context,
 
@@ -224,6 +231,16 @@ pub struct ResoRustApp {
     metadata_dialog: Option<MetadataDialog>,
     confirm_delete_playlist: Option<u64>,
     download: DownloadState,
+
+    update_rx: Option<Receiver<UpdateEvent>>,
+    update_available: Option<UpdateInfo>,
+    update_checking: bool,
+    update_check_manual: bool,
+    update_downloading: Option<f32>,
+    update_error: Option<String>,
+    update_dismissed_key: Option<String>,
+    last_update_check: u64,
+    show_update_popup: bool,
 
     rng: u64,
     status: Option<(String, f64)>,
@@ -286,6 +303,15 @@ impl ResoRustApp {
             metadata_dialog: None,
             confirm_delete_playlist: None,
             download: DownloadState::new(),
+            update_rx: None,
+            update_available: None,
+            update_checking: false,
+            update_check_manual: false,
+            update_downloading: None,
+            update_error: None,
+            update_dismissed_key: persisted.update_dismissed_key,
+            last_update_check: persisted.last_update_check,
+            show_update_popup: false,
             rng: seed | 1,
             status: None,
             dirty: false,
@@ -293,6 +319,9 @@ impl ResoRustApp {
         };
 
         app.start_scan();
+        // Checagem de atualização em segundo plano: nunca bloqueia a tela
+        // e falha em silêncio se estiver offline.
+        app.start_update_check(false);
         app
     }
 
@@ -1047,6 +1076,8 @@ impl ResoRustApp {
             shuffle: self.shuffle,
             repeat: self.repeat as u8,
             playlists: self.playlists.clone(),
+            update_dismissed_key: self.update_dismissed_key.clone(),
+            last_update_check: self.last_update_check,
         };
         state::save(&snapshot);
         self.dirty = false;
@@ -1350,6 +1381,176 @@ impl ResoRustApp {
         self.status = Some((message, now + 3.6));
     }
 
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_checking || self.update_downloading.is_some() {
+            return;
+        }
+        self.update_checking = true;
+        self.update_check_manual = manual;
+
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateEvent::CheckFinished(update::check_for_update()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_update(&mut self) {
+        // Tira o receiver do campo para poder chamar métodos &mut self
+        // (toast, save_state...) enquanto processa os eventos.
+        let Some(rx) = self.update_rx.take() else {
+            return;
+        };
+        let mut connected = true;
+        loop {
+            match rx.try_recv() {
+                Ok(UpdateEvent::CheckFinished(result)) => {
+                    self.update_checking = false;
+                    self.last_update_check = update::now_unix();
+                    self.mark_dirty();
+                    match result {
+                        Ok(CheckOutcome::Available(info)) => {
+                            let novo = self
+                                .update_available
+                                .as_ref()
+                                .map(|atual| atual.key != info.key)
+                                .unwrap_or(true);
+                            let dispensada =
+                                self.update_dismissed_key.as_deref() == Some(info.key.as_str());
+                            self.update_available = Some(info);
+                            self.update_error = None;
+                            // Pop-up só na primeira vez que esta versão aparece
+                            // (e nunca para uma versão já dispensada).
+                            if novo && !dispensada {
+                                self.show_update_popup = true;
+                            }
+                            if self.update_check_manual {
+                                self.toast("Há uma nova versão disponível.".to_owned());
+                            }
+                        }
+                        Ok(CheckOutcome::UpToDate) => {
+                            self.update_available = None;
+                            self.update_error = None;
+                            if self.update_check_manual {
+                                self.toast(format!(
+                                    "Você já está na versão mais recente (v{}).",
+                                    update::CURRENT_VERSION
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            self.update_error = Some(error.clone());
+                            if self.update_check_manual {
+                                self.toast(format!("Não foi possível verificar agora: {error}"));
+                            }
+                        }
+                    }
+                    self.update_check_manual = false;
+                }
+                Ok(UpdateEvent::DownloadProgress(fraction)) => {
+                    self.update_downloading = Some(fraction);
+                    self.ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Ok(UpdateEvent::DownloadFinished(result)) => {
+                    self.update_downloading = None;
+                    match result {
+                        Ok(new_exe) => {
+                            // Salva tudo antes de fechar para a troca pelo
+                            // script de instalação reiniciar o app atualizado.
+                            self.save_state();
+                            match update::install_update(&new_exe) {
+                                Ok(_) => {
+                                    self.ctx
+                                        .send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                Err(error) => {
+                                    self.toast(format!("Não foi possível aplicar a atualização: {error}"));
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            self.toast(format!("Falha ao baixar a atualização: {error}"));
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    connected = false;
+                    self.update_checking = false;
+                    self.update_downloading = None;
+                    break;
+                }
+            }
+        }
+        if connected {
+            self.update_rx = Some(rx);
+        }
+        if self.update_checking || self.update_downloading.is_some() {
+            self.ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+
+    /// Inicia o download e a instalação da atualização disponível.
+    /// Sem asset baixável (ou em build de desenvolvimento), abre o GitHub.
+    fn begin_update(&mut self) {
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        let Some(asset_url) = info.asset_url.clone() else {
+            open_url(&info.html_url);
+            return;
+        };
+        if !update::can_self_replace() {
+            open_url(&info.html_url);
+            self.toast(
+                "Esta é uma versão de desenvolvimento: baixe o novo executável no GitHub."
+                    .to_owned(),
+            );
+            return;
+        }
+
+        let file_name = info
+            .asset_name
+            .as_deref()
+            .and_then(|name| PathBuf::from(name).file_name().map(|n| n.to_owned()))
+            .unwrap_or_else(|| std::ffi::OsString::from("resorust-new.exe"));
+        let dest = state::config_dir().join("update").join(file_name);
+
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_downloading = Some(0.0);
+        self.show_update_popup = false;
+
+        let expected_size = info.asset_size;
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let result = update::download_update(&asset_url, &dest, move |fraction| {
+                let _ = progress_tx.send(UpdateEvent::DownloadProgress(fraction));
+            })
+            .and_then(|()| match expected_size {
+                Some(expected)
+                    if std::fs::metadata(&dest).map(|meta| meta.len()).ok() != Some(expected) =>
+                {
+                    Err("o download veio incompleto".to_owned())
+                }
+                _ => Ok(dest),
+            });
+            let _ = tx.send(UpdateEvent::DownloadFinished(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn dismiss_update_popup(&mut self) {
+        if let Some(info) = &self.update_available {
+            self.update_dismissed_key = Some(info.key.clone());
+            self.mark_dirty();
+        }
+        self.show_update_popup = false;
+    }
+
     fn open_folder(&mut self) {
         let _ = std::fs::create_dir_all(&self.folder);
 
@@ -1494,13 +1695,15 @@ impl ResoRustApp {
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
-        
-        
-        ui.set_max_height(
-            (ui.available_height() - PLAYER_BAR_HEIGHT + 2.0).max(220.0),
-        );
+        // A navegação rola se faltar altura; o cartão de atualização e o da
+        // pasta ficam sempre visíveis, fixos no rodapé da barra lateral.
+        let show_update =
+            self.update_available.is_some() || self.update_downloading.is_some();
+        let bottom_height = 72.0 + if show_update { 86.0 } else { 0.0 };
+        let nav_height = (ui.available_height() - bottom_height).max(120.0);
 
         egui::ScrollArea::vertical()
+            .max_height(nav_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -1596,10 +1799,16 @@ impl ResoRustApp {
             self.view = View::Settings;
         }
 
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            self.folder_card(ui);
-        });
             });
+
+        ui.add_space((ui.available_height() - bottom_height).max(0.0));
+        // Botão persistente de atualização: fica visível enquanto houver
+        // uma versão nova, mesmo depois de o pop-up ser dispensado.
+        if show_update {
+            self.update_card(ui);
+            ui.add_space(10.0);
+        }
+        self.folder_card(ui);
     }
 
     fn folder_card(&mut self, ui: &mut egui::Ui) {
@@ -1661,6 +1870,63 @@ impl ResoRustApp {
             .clicked()
         {
             self.open_folder();
+        }
+    }
+
+    fn update_card(&mut self, ui: &mut egui::Ui) {
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        let downloading = self.update_downloading;
+        let mut apply = false;
+
+        egui::Frame::NONE
+            .fill(alpha(ACCENT, 0.13))
+            .corner_radius(CornerRadius::same(12))
+            .stroke(Stroke::new(1.0, ACCENT_DARK))
+            .inner_margin(egui::Margin::same(11))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "NOVA VERSÃO v{} DISPONÍVEL",
+                        info.latest_version
+                    ))
+                    .font(theme::font_medium(8.5))
+                    .color(ACCENT_BRIGHT),
+                );
+                ui.add_space(6.0);
+                if let Some(fraction) = downloading {
+                    ui.label(
+                        RichText::new(format!(
+                            "Baixando atualização… {}%",
+                            (fraction * 100.0).round() as i32
+                        ))
+                        .font(theme::font(10.5))
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(ui.available_width())
+                            .animate(true),
+                    );
+                } else {
+                    let label = if info.asset_url.is_some() && update::can_self_replace() {
+                        "Atualizar agora"
+                    } else {
+                        "Ver atualização"
+                    };
+                    if widgets::action_button(ui, label, true, ui.available_width()).clicked() {
+                        apply = true;
+                    }
+                }
+                });
+            });
+
+        if apply {
+            self.begin_update();
         }
     }
 
@@ -2837,6 +3103,30 @@ impl ResoRustApp {
         let mut open = false;
         let mut rescan = false;
         let mut demo = false;
+        let mut check_update = false;
+        let mut apply_update = false;
+
+        let update_status = if self.update_checking {
+            "Verificando o GitHub…".to_owned()
+        } else if let Some(fraction) = self.update_downloading {
+            format!(
+                "Baixando atualização… {}%",
+                (fraction * 100.0).round() as i32
+            )
+        } else if let Some(info) = &self.update_available {
+            format!("Nova versão v{} disponível", info.latest_version)
+        } else if let Some(error) = &self.update_error {
+            format!("Última verificação falhou ({error}). Você continua offline normalmente.")
+        } else {
+            "Você está na versão mais recente".to_owned()
+        };
+        let update_button_label = self.update_available.as_ref().map(|info| {
+            if info.asset_url.is_some() && update::can_self_replace() {
+                "Atualizar agora"
+            } else {
+                "Ver atualização no GitHub"
+            }
+        });
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -2952,6 +3242,55 @@ impl ResoRustApp {
                 }
 
                 ui.add_space(12.0);
+                settings_card(ui, "Atualizações", |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Versão atual: v{} · build {}",
+                            update::CURRENT_VERSION,
+                            update::short_sha(update::BUILD_SHA)
+                        ))
+                        .font(theme::font(11.0))
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&update_status)
+                            .font(theme::font(11.0))
+                            .color(if self.update_available.is_some() {
+                                ACCENT_BRIGHT
+                            } else {
+                                TEXT_MUTED
+                            }),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if !self.update_checking
+                            && self.update_downloading.is_none()
+                            && widgets::action_button(ui, "Verificar agora", false, 0.0)
+                                .clicked()
+                        {
+                            check_update = true;
+                        }
+                        if let Some(label) = update_button_label {
+                            if self.update_downloading.is_none()
+                                && widgets::action_button(ui, label, true, 0.0).clicked()
+                            {
+                                apply_update = true;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "A checagem é feita em segundo plano ao abrir o app. \
+                             Se estiver offline, ela simplesmente é ignorada.",
+                        )
+                        .font(theme::font(10.0))
+                        .color(TEXT_FAINT),
+                    );
+                });
+
+                ui.add_space(12.0);
                 settings_card(ui, "Sobre", |ui| {
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
@@ -2959,9 +3298,12 @@ impl ResoRustApp {
                         ui.add_space(4.0);
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new("ResoRust 0.1.0")
-                                    .font(theme::font_semi(14.0))
-                                    .color(TEXT),
+                                RichText::new(format!(
+                                    "ResoRust v{}",
+                                    update::CURRENT_VERSION
+                                ))
+                                .font(theme::font_semi(14.0))
+                                .color(TEXT),
                             );
                             ui.label(
                                 RichText::new("Player de música offline")
@@ -3012,6 +3354,12 @@ impl ResoRustApp {
         if demo {
             self.create_demo();
         }
+        if check_update {
+            self.start_update_check(true);
+        }
+        if apply_update {
+            self.begin_update();
+        }
     }
 
     
@@ -3027,6 +3375,7 @@ impl ResoRustApp {
         self.track_picker_window(ctx);
         self.metadata_dialog_window(ctx);
         self.delete_confirm_window(ctx);
+        self.update_popup_window(ctx);
     }
 
     fn playlist_dialog_window(&mut self, ctx: &egui::Context) {
@@ -3561,6 +3910,101 @@ impl ResoRustApp {
         }
     }
 
+    fn update_popup_window(&mut self, ctx: &egui::Context) {
+        if !self.show_update_popup || self.update_downloading.is_some() {
+            return;
+        }
+        let Some(info) = self.update_available.clone() else {
+            self.show_update_popup = false;
+            return;
+        };
+        // Não empilha por cima de outro diálogo: fica para depois.
+        if self.playlist_dialog.is_some()
+            || self.track_picker.is_some()
+            || self.metadata_dialog.is_some()
+            || self.confirm_delete_playlist.is_some()
+        {
+            return;
+        }
+
+        let notes = info.notes.as_deref().map(|text| {
+            let trimmed = text.trim();
+            if trimmed.chars().count() > 320 {
+                format!("{}…", trimmed.chars().take(320).collect::<String>())
+            } else {
+                trimmed.to_owned()
+            }
+        });
+
+        let mut later = false;
+        let mut apply = false;
+        egui::Window::new("Atualização disponível")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(dialog_frame())
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Há uma nova versão do ResoRust: v{} (você está na v{}).",
+                        info.latest_version,
+                        update::CURRENT_VERSION
+                    ))
+                    .font(theme::font_semi(14.0))
+                    .color(TEXT),
+                );
+                if let Some(title) = &info.title {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(title).font(theme::font(11.5)).color(TEXT_MUTED),
+                    );
+                }
+                if let Some(notes) = &notes {
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(140.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(notes)
+                                    .font(theme::font(11.0))
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Se você adiar, dá para atualizar depois pelo botão na barra lateral.",
+                    )
+                    .font(theme::font(10.5))
+                    .color(TEXT_FAINT),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if widgets::action_button(ui, "Agora não", false, 110.0).clicked() {
+                        later = true;
+                    }
+                    let label = if info.asset_url.is_some() && update::can_self_replace() {
+                        "Atualizar"
+                    } else {
+                        "Ver no GitHub"
+                    };
+                    if widgets::action_button(ui, label, true, 140.0).clicked() {
+                        apply = true;
+                    }
+                });
+            });
+
+        if later {
+            self.dismiss_update_popup();
+        }
+        if apply {
+            self.begin_update();
+        }
+    }
+
     fn player_bar(&mut self, ui: &mut egui::Ui) {
         let full = ui.available_width();
         let height = ui.available_height();
@@ -3913,6 +4357,7 @@ impl eframe::App for ResoRustApp {
         self.ctx = ctx.clone();
         self.poll_scan();
         self.poll_download();
+        self.poll_update();
         self.tick();
 
         
@@ -4015,6 +4460,21 @@ fn read_clipboard() -> Option<String> {
 #[cfg(not(target_os = "windows"))]
 fn read_clipboard() -> Option<String> {
     None
+}
+
+fn open_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("explorer").arg(url).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 fn section_label(ui: &mut egui::Ui, text: &str) {

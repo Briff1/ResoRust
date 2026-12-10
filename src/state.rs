@@ -23,6 +23,14 @@ pub struct Persisted {
     pub shuffle: bool,
     pub repeat: u8,
     pub playlists: Vec<Playlist>,
+    /// Tag/SHA da atualização que o usuário dispensou em "Agora não".
+    /// Nesse caso o pop-up não volta para essa mesma versão, mas o botão
+    /// de atualizar continua visível na barra lateral.
+    #[serde(default)]
+    pub update_dismissed_key: Option<String>,
+    /// Última checagem de atualização (segundos desde a época Unix).
+    #[serde(default)]
+    pub last_update_check: u64,
 }
 
 impl Default for Persisted {
@@ -35,6 +43,8 @@ impl Default for Persisted {
             shuffle: false,
             repeat: 0,
             playlists: Vec::new(),
+            update_dismissed_key: None,
+            last_update_check: 0,
         }
     }
 }
@@ -124,6 +134,8 @@ mod tests {
         assert!(decoded.favorites.is_empty());
         assert!(decoded.playlists.is_empty());
         assert_eq!(decoded.repeat, 0);
+        assert_eq!(decoded.update_dismissed_key, None);
+        assert_eq!(decoded.last_update_check, 0);
     }
 
     #[test]

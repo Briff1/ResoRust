@@ -6,6 +6,7 @@ mod demo;
 mod library;
 mod state;
 mod theme;
+mod update;
 mod widgets;
 
 use std::sync::Arc;
